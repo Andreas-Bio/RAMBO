@@ -330,14 +330,20 @@ SEXP hamming_mismatches_aligned_dual(Rcpp::CharacterVector seqs,
   merged_mems  <- list()
   skipped_small <- 0L
   
-  for (seed_id in names(groups)) {
-    merge_ids <- groups[[seed_id]]
+ for (step in seq_len(nrow(cons_tbl))) {
+    if (!length(groups)) break
+
+    merge_ids <- groups[[1L]]
+    groups <- groups[-1L]
+    seed_id <- merge_ids[[1L]]
+
     ord <- order(Dcounts[seed_id, merge_ids], na.last = NA)
     merge_ids <- merge_ids[ord]
-    
+
     built <- if (!iupac_guard) {
-      member_idx  <- unname(id_to_idx[merge_ids])
-      pooled_reads<- do.call(c, reads_by_id[member_idx])
+      member_idx <- unname(id_to_idx[merge_ids])
+      pooled_reads <- do.call(c, reads_by_id[member_idx])
+
       list(
         accepted_ids = merge_ids,
         pooled_reads = pooled_reads,
@@ -358,50 +364,97 @@ SEXP hamming_mismatches_aligned_dual(Rcpp::CharacterVector seqs,
         iupac_delta_rel     = iupac_delta_rel
       )
     }
-    
-    if (!length(built$accepted_ids)) { skipped_small <- skipped_small + 1L; next }
-    
+
+    if (!length(built$accepted_ids)) {
+      skipped_small <- skipped_small + 1L
+      next
+    }
+
     # compute consensus if not already available
     pooled_reads <- built$pooled_reads
     in_mask <- !endsWith(names(pooled_reads), "_OUTLIER")
     pooled_in <- pooled_reads[in_mask]
-    rn_core <- sub("_OUTLIER$", "", names(pooled_in), perl=TRUE)
+    rn_core <- sub("_OUTLIER$", "", names(pooled_in), perl = TRUE)
     idx <- unname(ali_index[rn_core])
-    
+
     merged_seq <- if (is.null(built$consensus)) {
       process_consensus_for_cluster(
         cluster_seqs            = pooled_in,
         cluster_qual_char_lists = ali_qchar[idx],
-        min_phred       = phred_threshold,
-        iupac_min_count = iupac_min_count,
-        iupac_min_prop  = iupac_min_prop
+        min_phred               = phred_threshold,
+        iupac_min_count         = iupac_min_count,
+        iupac_min_prop          = iupac_min_prop
       )
-    } else built$consensus
-    
+    } else {
+      built$consensus
+    }
+
     in_chr <- as.character(pooled_in)
-    Lr <- unique(nchar(in_chr)); if (length(Lr) != 1L) stop("Inlier reads must share the same alignment length.")
+    Lr <- unique(nchar(in_chr))
+
+    if (length(Lr) != 1L) {
+      stop("Inlier reads must share the same alignment length.")
+    }
+
     imd <- pairwise_IMD_percent(in_chr, cap = 200L)
-    d_to_cons <- vapply(seq_along(in_chr), function(i)
-      hamming_mismatches_aligned_dual(c(in_chr[i], merged_seq), ambig=TRUE, return_percent=FALSE),
-      numeric(1))
+
+    d_to_cons <- vapply(
+      seq_along(in_chr),
+      function(i) {
+        hamming_mismatches_aligned_dual(
+          c(in_chr[i], merged_seq),
+          ambig = TRUE,
+          return_percent = FALSE
+        )
+      },
+      numeric(1)
+    )
+
     mdc <- stats::median(100 * d_to_cons / Lr, na.rm = TRUE)
     n_iup <- stringr::str_count(merged_seq, "[RYKMSWBDHVN]")
-    ulen  <- nchar(gsub("-", "", merged_seq))
-    nin   <- length(in_chr)
-    
-    core <- paste0("CL", paste0(sub("^CL", "", sort(built$accepted_ids)), collapse = "_"))
-    label <- paste0(core,
-                    "_IMD", formatC(imd, digits=2, format="f"),
-                    "_MDC", formatC(mdc, digits=2, format="f"),
-                    "_NIUPAC", n_iup,
-                    "_NSEQ", nin,
-                    "_LEN", ulen)
-    
-    out_reads <- file.path(dir_out, paste0(stem, "_", core, "_merged.fasta"))
+    ulen <- nchar(gsub("-", "", merged_seq))
+    nin <- length(in_chr)
+
+    core <- paste0(
+      "CL",
+      paste0(sub("^CL", "", sort(built$accepted_ids)), collapse = "_")
+    )
+
+    label <- paste0(
+      core,
+      "_IMD", formatC(imd, digits = 2, format = "f"),
+      "_MDC", formatC(mdc, digits = 2, format = "f"),
+      "_NIUPAC", n_iup,
+      "_NSEQ", nin,
+      "_LEN", ulen
+    )
+
+    out_reads <- file.path(
+      dir_out,
+      paste0(stem, "_", core, "_merged.fasta")
+    )
+
     Biostrings::writeXStringSet(pooled_reads, out_reads)
-    
+
     merged_cons[[label]] <- merged_seq
     merged_mems[[label]] <- built$accepted_ids
+
+    merge_ids <- setdiff(merge_ids, built$accepted_ids)
+
+    if (length(merge_ids) > 1L) {
+      hc <- hclust(
+        as.dist(Dcounts[merge_ids, merge_ids, drop = FALSE]),
+        method = "single"
+      )
+      lab <- cutree(hc, h = max_pairwise_distance)
+      groups <- c(groups, lapply(split(merge_ids, lab), sort))
+    } else if (length(merge_ids)) {
+      groups <- c(groups, list(merge_ids))
+    }
+  }
+
+  if (length(groups)) {
+    stop("Not all merge groups were processed.")
   }
   
   out_fasta <- if (length(merged_cons)) {
