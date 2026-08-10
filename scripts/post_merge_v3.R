@@ -330,12 +330,12 @@ SEXP hamming_mismatches_aligned_dual(Rcpp::CharacterVector seqs,
   merged_mems  <- list()
   skipped_small <- 0L
   
-  for (step in seq_len(nrow(cons_tbl))) {
+    for (step in seq_len(nrow(cons_tbl))) {
     if (!length(groups)) break
 
     merge_ids <- groups[[1L]]
+    seed_id <- names(groups)[[1L]]
     groups <- groups[-1L]
-    seed_id <- merge_ids[[1L]]
 
     ord <- order(Dcounts[seed_id, merge_ids], na.last = NA)
     merge_ids <- merge_ids[ord]
@@ -438,7 +438,10 @@ SEXP hamming_mismatches_aligned_dual(Rcpp::CharacterVector seqs,
     merged_mems[[label]] <- built$accepted_ids
 
     merge_ids <- setdiff(merge_ids, built$accepted_ids)
-    groups <- c(groups, as.list(merge_ids))
+    groups <- c(
+      groups,
+      setNames(as.list(merge_ids), merge_ids)
+    )
   }
 
   if (length(groups)) {
