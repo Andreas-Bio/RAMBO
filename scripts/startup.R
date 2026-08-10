@@ -33,21 +33,21 @@ ensure_required_packages <- function(required_packages) {
     if (!success) stop(sprintf("Failed to install package: %s after %d attempts", pkg, max_tries))
   }
 
-  # Unload first
-  unload_packages(required_packages)
+# Ensure BiocManager is available
+if (!requireNamespace("BiocManager", quietly = TRUE)) {
+  install.packages("BiocManager", quiet = TRUE)
+}
 
-  # Ensure BiocManager is available
-  if (!requireNamespace("BiocManager", quietly = TRUE)) {
-    install.packages("BiocManager", quiet = TRUE)
-  }
+# Install missing packages
+for (pkg in required_packages) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    # Unload only a package that is about to be installed
+    unload_packages(pkg)
 
-  # Install missing packages
-  for (pkg in required_packages) {
-    if (!requireNamespace(pkg, quietly = TRUE)) {
-      is_bioc <- pkg %in% bioc_packages
-      safe_install(pkg, use_bioc = is_bioc)
-    }
+    is_bioc <- pkg %in% bioc_packages
+    safe_install(pkg, use_bioc = is_bioc)
   }
+}
 
   # Load everything
   invisible(lapply(required_packages, function(pkg) library(pkg, character.only = TRUE)))
