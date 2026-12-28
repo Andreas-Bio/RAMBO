@@ -273,7 +273,16 @@ hierarchical_column_weights <- function(
   
   # Schrittgrenzen wie gehabt, aber auf hc
   if (step_mode == "quantile_merge_heights") {
-    merge_sizes <- rev(seq(nrow(hc$merge)))
+    # Each internal node contains its two children's actual read counts.
+    node_sizes <- integer(nrow(hc$merge))
+    for (node in seq_len(nrow(hc$merge))) {
+      children <- hc$merge[node, ]
+      child_sizes <- rep.int(1L, 2L)
+      internal <- children > 0L
+      child_sizes[internal] <- node_sizes[children[internal]]
+      node_sizes[node] <- sum(child_sizes)
+    }
+    merge_sizes <- rev(node_sizes)
     heights     <- rev(hc$height)
     merge_df    <- data.frame(height = heights, size = merge_sizes)
     threshold   <- pmax(min_branch_size, min_branch_frac * n)
@@ -402,8 +411,91 @@ hierarchical_column_weights <- function(
   attr(col_weights, "step_heights")      <- step_bounds
   attr(col_weights, "tree_positions")    <- tree_pos
   attr(col_weights, "feature_positions") <- feature_pos
-  
   col_weights * 1000
+}
+
+
+minor_feature_deduplicated_umap <- function(extr_features,
+                                            fq,
+                                            n_components = 5L) {
+  n <- length(fq)
+  read_ids <- as.character(ShortRead::id(fq))
+  n_components <- as.integer(n_components)
+  
+  if (is.null(extr_features$features) || ncol(extr_features$features) == 0L) {
+    out <- matrix(0, nrow = n, ncol = n_components)
+    rownames(out) <- read_ids
+    return(out)
+  }
+  
+  feature_matrix <- as.matrix(extr_features$features)
+  if (nrow(feature_matrix) != n) {
+    stop("Minor-feature matrix and FASTQ contain different numbers of reads")
+  }
+  
+  feature_weights <- as.numeric(extr_features$weights)
+  if (length(feature_weights) != ncol(feature_matrix) ||
+      !any(is.finite(feature_weights) & feature_weights > 0)) {
+    feature_weights <- rep(1, ncol(feature_matrix))
+  }
+  
+  feature_weights[!is.finite(feature_weights) | feature_weights < 0] <- 0
+  
+  feature_matrix <- sweep(
+    feature_matrix,
+    2L,
+    sqrt(feature_weights / sum(feature_weights)),
+    "*"
+  )
+  
+  feature_keys <- apply(feature_matrix, 1L, paste, collapse = "\r")
+  unique_keys <- unique(feature_keys)
+  inverse_index <- match(feature_keys, unique_keys)
+  unique_matrix <- feature_matrix[
+    match(unique_keys, feature_keys),
+    ,
+    drop = FALSE
+  ]
+  n_unique <- nrow(unique_matrix)
+  
+  if (n_unique == 1L) {
+    unique_umap <- matrix(
+      0,
+      nrow = 1L,
+      ncol = n_components
+    )
+  } else if (n_unique == 2L) {
+    unique_umap <- matrix(
+      0,
+      nrow = 2L,
+      ncol = n_components
+    )
+    
+    unique_umap[2L, 1L] <- sqrt(
+      sum((unique_matrix[2L, ] - unique_matrix[1L, ])^2)
+    )
+    
+    if (!is.finite(unique_umap[2L, 1L]) ||
+        unique_umap[2L, 1L] == 0) {
+      unique_umap[2L, 1L] <- 1
+    }
+  } else {
+    set.seed(1)
+    
+    unique_umap <- uwot::umap2(
+      unique_matrix,
+      n_neighbors = min(5L, n_unique - 1L),
+      n_components = n_components,
+      min_dist = 0,
+      init = if (n_unique <= 6L) "random" else "spectral",
+      n_threads = 1L,
+      n_sgd_threads = 0
+    )
+  }
+  
+  out <- unique_umap[inverse_index, , drop = FALSE]
+  rownames(out) <- read_ids
+  out
 }
 
 
@@ -664,8 +756,8 @@ mix_dist_auto_noknn <- function(
   lam_vec <- lambda_max - (lambda_max - lambda_min) * pmin(1, cov_norm * ncol(F) / pmax(1L, min_feat_read))
   out <- numeric(length(dj))
   k <- 1L
-  for (i in 2:n){
-    for (j in 1:(i - 1L)){
+  for (j in seq_len(n - 1L)){
+    for (i in seq.int(j + 1L, n)){
       lam_j <- max(lambda_min, min(lambda_max, max(lam_vec[i], lam_vec[j])))
       lam_u <- max(floor_kmer, 1 - lam_j)
       s <- lam_j + lam_u
@@ -1113,6 +1205,865 @@ minpts_sweep2 <- function(
                   c("minPts", "n_clusters", "max_size", "noise_frac", "prob_mean", "stability_mean",
                     "ambig_bases", "ambig_bases_raw", "s_noise", "s_prob", "s_stab", "s_ambig",
                     "s_parsimony", "objective")]
+}
+
+select_guarded_minpts <- function(
+    D,
+    feature_matrix,
+    baseline_minPts,
+    outlier_threshold = detect_rare_minor_dual.max_gap_frac,
+    min_cluster_reads = 6L
+) {
+  n_reads <- attr(D, "Size")
+  baseline_minPts <- as.integer(baseline_minPts)
+  
+  candidate_minPts <- c(
+    3L, 4L, 5L, 7L, 9L, 12L, 15L, 18L, 21L, 24L,
+    30L, 35L, 40L, 50L, 60L
+  )
+  
+  candidate_minPts <- sort(unique(c(
+    candidate_minPts[candidate_minPts < baseline_minPts],
+    baseline_minPts
+  )))
+  
+  candidate_minPts <- candidate_minPts[
+    candidate_minPts >= 3L & candidate_minPts < n_reads
+  ]
+  
+  baseline_index <- match(baseline_minPts, candidate_minPts)
+  
+  if (is.na(baseline_index)) {
+    stop("The selected baseline minPts is not valid.")
+  }
+  
+  feature_matrix <- as.matrix(feature_matrix)
+  
+  adjusted_rand_index_local <- function(a, b) {
+    tab <- table(a, b)
+    choose2 <- function(x) x * (x - 1) / 2
+    
+    sum_nij <- sum(choose2(tab))
+    sum_ai <- sum(choose2(rowSums(tab)))
+    sum_bj <- sum(choose2(colSums(tab)))
+    total <- choose2(sum(tab))
+    
+    expected <- if (total > 0) sum_ai * sum_bj / total else 0
+    maximum <- 0.5 * (sum_ai + sum_bj)
+    
+    if (maximum == expected) return(1)
+    
+    (sum_nij - expected) / (maximum - expected)
+  }
+  
+  effective_labels_local <- function(fit) {
+    labels <- as.integer(fit$cluster)
+    scores <- fit$outlier_scores
+    
+    if (is.null(scores) || !length(scores)) {
+      scores <- rep(0, length(labels))
+    }
+    
+    scores[!is.finite(scores)] <- 0
+    labels[labels == 0L | scores >= outlier_threshold] <- 0L
+    
+    sizes <- table(labels[labels > 0L])
+    small <- as.integer(names(sizes)[sizes < min_cluster_reads])
+    
+    if (length(small)) {
+      labels[labels %in% small] <- 0L
+    }
+    
+    labels
+  }
+  
+  feature_conflict_local <- function(labels) {
+    if (!ncol(feature_matrix) ||
+        !any(feature_matrix != 0L, na.rm = TRUE)) {
+      return(c(sites = 0L, support = 0L))
+    }
+    
+    sites <- 0L
+    support_total <- 0L
+    
+    for (cluster in sort(unique(labels[labels > 0L]))) {
+      idx <- which(labels == cluster)
+      
+      n_minor <- colSums(
+        feature_matrix[idx, , drop = FALSE] > 0L,
+        na.rm = TRUE
+      )
+      
+      support <- pmin(n_minor, length(idx) - n_minor)
+      keep <- support >= 5L
+      
+      sites <- sites + sum(keep)
+      support_total <- support_total + sum(support[keep])
+    }
+    
+    c(sites = sites, support = support_total)
+  }
+  
+  fit_one <- function(minPts) {
+    fit <- dbscan::hdbscan(
+      D,
+      minPts = minPts,
+      cluster_selection_epsilon = 0.05
+    )
+    
+    labels <- effective_labels_local(fit)
+    sizes <- table(labels[labels > 0L])
+    conflicts <- feature_conflict_local(labels)
+    
+    membership <- mean(fit$membership_prob, na.rm = TRUE)
+    if (!is.finite(membership)) membership <- 0
+    
+    list(
+      fit = fit,
+      labels = labels,
+      clusters = length(sizes),
+      noise = mean(labels == 0L),
+      membership = membership,
+      min_cluster = if (length(sizes)) {
+        min(as.integer(sizes))
+      } else {
+        0L
+      },
+      conflict_sites = unname(conflicts[["sites"]]),
+      conflict_support = unname(conflicts[["support"]])
+    )
+  }
+  
+  candidates <- lapply(candidate_minPts, fit_one)
+  baseline <- candidates[[baseline_index]]
+  
+  stability <- vapply(seq_along(candidates), function(i) {
+    neighbours <- intersect(
+      c(i - 1L, i + 1L),
+      seq_along(candidates)
+    )
+    
+    neighbours <- neighbours[vapply(neighbours, function(j) {
+      candidates[[j]]$clusters == candidates[[i]]$clusters
+    }, logical(1L))]
+    
+    if (!length(neighbours)) return(0)
+    
+    max(vapply(neighbours, function(j) {
+      adjusted_rand_index_local(
+        candidates[[i]]$labels,
+        candidates[[j]]$labels
+      )
+    }, numeric(1L)))
+  }, numeric(1L))
+  
+  clusters <- vapply(candidates, `[[`, numeric(1L), "clusters")
+  noise <- vapply(candidates, `[[`, numeric(1L), "noise")
+  membership <- vapply(candidates, `[[`, numeric(1L), "membership")
+  min_cluster <- vapply(candidates, `[[`, numeric(1L), "min_cluster")
+  conflict_sites <- vapply(candidates, `[[`, numeric(1L), "conflict_sites")
+  conflict_support <- vapply(candidates, `[[`, numeric(1L), "conflict_support")
+  
+  conflict_evidence <-
+    conflict_sites <= baseline$conflict_sites - 2L &
+    conflict_support <= baseline$conflict_support - 5L
+  
+  noise_plateau_evidence <-
+    noise <= baseline$noise - 0.05 &
+    membership >= baseline$membership
+  
+  stable_partition <-
+    stability >= 0.93 |
+    (
+      stability >= 0.82 &
+        baseline$conflict_support >= 100L &
+        conflict_support <= baseline$conflict_support - 100L
+    )
+  
+  eligible <-
+    candidate_minPts < baseline_minPts &
+    clusters > baseline$clusters &
+    noise <= baseline$noise + 0.31 &
+    noise <= 0.35 &
+    membership >= baseline$membership - 0.25 &
+    conflict_sites <= 3L &
+    conflict_support <= ifelse(
+      membership >= baseline$membership - 0.05,
+      pmax(10L, baseline$conflict_support / 2),
+      10L
+    ) &
+    min_cluster >= 10L &
+    stable_partition &
+    (conflict_evidence | noise_plateau_evidence)
+  
+  eligible_indices <- which(eligible)
+  
+  selected_index <- if (length(eligible_indices)) {
+    low_noise <- eligible_indices[
+      noise[eligible_indices] <=
+        min(noise[eligible_indices]) + 0.01
+    ]
+    
+    low_noise[[which.max(candidate_minPts[low_noise])]]
+  } else {
+    baseline_index
+  }
+  
+  diagnostics <- data.frame(
+    minPts = candidate_minPts,
+    clusters = clusters,
+    noise = noise,
+    membership = membership,
+    min_cluster = min_cluster,
+    conflict_sites = conflict_sites,
+    conflict_support = conflict_support,
+    stability = stability,
+    conflict_evidence = conflict_evidence,
+    noise_plateau_evidence = noise_plateau_evidence,
+    eligible = eligible,
+    selected = seq_along(candidates) == selected_index,
+    stringsAsFactors = FALSE
+  )
+  
+  list(
+    minPts = candidate_minPts[[selected_index]],
+    fit = candidates[[selected_index]]$fit,
+    diagnostics = diagnostics
+  )
+}
+
+
+# Sequential refinement of existing clusters. The linked-position split is
+# tried first. A supported-site split is accepted only when the existing RAMBO
+# features also yield a split and the supported-site noise does not exceed the
+# smallest resulting cluster. Each parent cluster can therefore be changed by
+# at most one refinement.
+refine_variant_clusters <- function(
+    fq,
+    labels,
+    is_outlier,
+    feature_matrix = NULL,
+    feature_weights = NULL,
+    consensus_fq = fq,
+    min_cluster_size = 6L,
+    min_phred = 15L,
+    iupac_min_count = 3L,
+    iupac_min_prop = 0.25,
+    retained_columns = NULL
+) {
+  labels <- as.integer(labels)
+  is_outlier <- as.integer(is_outlier)
+  min_cluster_size <- as.integer(min_cluster_size)
+  
+  n_reads <- length(fq)
+  if (length(labels) != n_reads || length(is_outlier) != n_reads) {
+    stop("labels and is_outlier must contain one value per read")
+  }
+  if (min_cluster_size < 2L) {
+    stop("min_cluster_size must be at least 2")
+  }
+  
+  read_ids <- as.character(ShortRead::id(fq))
+  consensus_ids <- as.character(ShortRead::id(consensus_fq))
+  consensus_index <- match(read_ids, consensus_ids)
+  if (anyNA(consensus_index)) {
+    stop("consensus_fq is missing reads present in fq")
+  }
+  
+  sequences <- toupper(as.character(ShortRead::sread(consensus_fq))[consensus_index])
+  quality_strings <- Biostrings::quality(consensus_fq) |>
+    Biostrings::quality() |>
+    as.character()
+  quality_strings <- quality_strings[consensus_index]
+  qualities <- lapply(quality_strings, function(x) utf8ToInt(x) - 33L)
+  if (any(nchar(sequences) != lengths(qualities))) {
+    stop("Sequence and quality lengths differ in consensus_fq")
+  }
+  
+  features <- NULL
+  if (!is.null(feature_matrix) && length(feature_matrix)) {
+    features <- as.matrix(feature_matrix)
+    if (!is.null(rownames(features))) {
+      feature_index <- match(read_ids, rownames(features))
+      if (anyNA(feature_index)) {
+        stop("feature_matrix is missing reads present in fq")
+      }
+      features <- features[feature_index, , drop = FALSE]
+    } else if (nrow(features) != n_reads) {
+      stop("feature_matrix must contain one row per read")
+    }
+    storage.mode(features) <- "numeric"
+  }
+  
+  if (!is.null(features) && ncol(features)) {
+    feature_weights <- as.numeric(feature_weights)
+    if (length(feature_weights) != ncol(features) ||
+        !any(is.finite(feature_weights) & feature_weights > 0)) {
+      feature_weights <- rep(1, ncol(features))
+    }
+    feature_weights[!is.finite(feature_weights) | feature_weights < 0] <- 0
+  } else {
+    features <- NULL
+    feature_weights <- numeric(0)
+  }
+  
+  bases <- c("A", "C", "G", "T")
+  ambiguous_bases <- c("R", "Y", "K", "M", "S", "W", "B", "D", "H", "V", "N")
+  iupac_lookup <- c(
+    A = "A", C = "C", G = "G", T = "T",
+    AC = "M", AG = "R", AT = "W", CG = "S", CT = "Y", GT = "K",
+    ACG = "V", ACT = "H", AGT = "D", CGT = "B", ACGT = "N"
+  )
+  iupac_masks <- c(
+    A = 1L, C = 2L, G = 4L, T = 8L, R = 5L, Y = 10L,
+    S = 6L, W = 9L, K = 12L, M = 3L, B = 14L, D = 13L,
+    H = 11L, V = 7L, N = 15L, `-` = 0L
+  )
+  
+  homopolymer_mask_local <- function(sequence_matrix) {
+    n <- nrow(sequence_matrix)
+    width <- ncol(sequence_matrix)
+    hits <- matrix(FALSE, nrow = n, ncol = width)
+    
+    for (row in seq_len(n)) {
+      run_base <- ""
+      run_indices <- integer(0)
+      base_count <- 0L
+      
+      finish_run <- function() {
+        if (base_count >= 6L) hits[row, run_indices] <<- TRUE
+      }
+      
+      for (column in seq_len(width)) {
+        base <- sequence_matrix[row, column]
+        if (base %in% bases) {
+          if (!nzchar(run_base)) {
+            run_base <- base
+            run_indices <- column
+            base_count <- 1L
+          } else if (base == run_base) {
+            run_indices <- c(run_indices, column)
+            base_count <- base_count + 1L
+          } else {
+            finish_run()
+            run_base <- base
+            run_indices <- column
+            base_count <- 1L
+          }
+        } else if (base == "-" && nzchar(run_base)) {
+          run_indices <- c(run_indices, column)
+        } else {
+          finish_run()
+          run_base <- ""
+          run_indices <- integer(0)
+          base_count <- 0L
+        }
+      }
+      finish_run()
+    }
+    
+    core <- colMeans(hits) >= 0.5
+    remove <- which(core)
+    if (!length(remove)) return(rep(FALSE, width))
+    
+    for (column in which(core)) {
+      scan <- column + 1L
+      while (scan <= width) {
+        if (scan %in% remove) {
+          scan <- scan + 1L
+          next
+        }
+        if (mean(sequence_matrix[, scan] == "-") <= 0.2) break
+        remove <- c(remove, scan)
+        scan <- scan + 1L
+      }
+      
+      scan <- column - 1L
+      while (scan >= 1L) {
+        if (scan %in% remove) {
+          scan <- scan - 1L
+          next
+        }
+        if (mean(sequence_matrix[, scan] == "-") <= 0.2) break
+        remove <- c(remove, scan)
+        scan <- scan - 1L
+      }
+    }
+    
+    mask <- rep(FALSE, width)
+    mask[unique(remove)] <- TRUE
+    mask
+  }
+  
+  consensus_local <- function(indices) {
+    sequence_matrix <- do.call(
+      rbind,
+      strsplit(sequences[indices], "", fixed = TRUE)
+    )
+    quality_matrix <- do.call(rbind, qualities[indices])
+    hp_mask <- homopolymer_mask_local(sequence_matrix)
+    consensus <- character(ncol(sequence_matrix))
+    
+    for (column in seq_len(ncol(sequence_matrix))) {
+      calls <- sequence_matrix[, column]
+      qscores <- quality_matrix[, column]
+      valid <- (qscores >= min_phred & calls %in% bases) | calls == "-"
+      
+      if (sum(valid) < 3L) {
+        valid <- rep(FALSE, length(calls))
+        keep <- order(-qscores, method = "radix")[seq_len(min(3L, length(calls)))]
+        valid[keep] <- TRUE
+      }
+      
+      counts <- table(factor(calls[valid], levels = c("-", bases)))
+      counts <- as.integer(counts)
+      names(counts) <- c("-", bases)
+      
+      if (hp_mask[column]) {
+        present <- c("-", bases)[counts > 0L]
+        consensus[column] <- if (length(present)) {
+          present[which.max(counts[present])]
+        } else {
+          "N"
+        }
+        next
+      }
+      
+      nucleotide_counts <- counts[bases]
+      nucleotide_total <- sum(nucleotide_counts)
+      if (counts[["-"]] > nucleotide_total) {
+        consensus[column] <- "-"
+        next
+      }
+      
+      supported <- bases[
+        nucleotide_counts >= iupac_min_count &
+          nucleotide_total > 0L &
+          nucleotide_counts / pmax(1L, nucleotide_total) >= iupac_min_prop
+      ]
+      if (!length(supported)) supported <- bases[which.max(nucleotide_counts)]
+      key <- paste0(sort(supported), collapse = "")
+      consensus[column] <- unname(iupac_lookup[[key]])
+    }
+    
+    paste0(consensus, collapse = "")
+  }
+  
+  compatible_distance_local <- function(first, second) {
+    first_chars <- strsplit(first, "", fixed = TRUE)[[1L]]
+    second_chars <- strsplit(second, "", fixed = TRUE)[[1L]]
+    first_length <- length(first_chars)
+    second_length <- length(second_chars)
+    common <- min(first_length, second_length)
+    if (!common) return(abs(first_length - second_length))
+    
+    first_chars <- first_chars[seq_len(common)]
+    second_chars <- second_chars[seq_len(common)]
+    gap <- first_chars == "-" | second_chars == "-"
+    mismatch <- sum(gap & first_chars != second_chars)
+    nongap <- which(!gap)
+    if (length(nongap)) {
+      first_mask <- unname(iupac_masks[first_chars[nongap]])
+      second_mask <- unname(iupac_masks[second_chars[nongap]])
+      first_mask[is.na(first_mask)] <- 0L
+      second_mask[is.na(second_mask)] <- 0L
+      mismatch <- mismatch + sum(bitwAnd(first_mask, second_mask) == 0L)
+    }
+    mismatch + abs(first_length - second_length)
+  }
+  
+  make_candidate <- function(parent, groups) {
+    groups <- groups[lengths(groups) >= min_cluster_size]
+    if (length(groups) < 2L) return(NULL)
+    
+    consensuses <- vapply(groups, consensus_local, character(1L))
+    kept_groups <- list()
+    kept_consensuses <- character(0)
+    
+    for (i in seq_along(groups)) {
+      match_index <- which(vapply(
+        kept_consensuses,
+        function(current) compatible_distance_local(consensuses[[i]], current) == 0L,
+        logical(1L)
+      ))
+      
+      if (!length(match_index)) {
+        kept_groups[[length(kept_groups) + 1L]] <- groups[[i]]
+        kept_consensuses <- c(kept_consensuses, consensuses[[i]])
+      } else {
+        target <- match_index[[1L]]
+        kept_groups[[target]] <- c(kept_groups[[target]], groups[[i]])
+        kept_consensuses[[target]] <- consensus_local(kept_groups[[target]])
+      }
+    }
+    
+    if (length(kept_groups) < 2L ||
+        any(lengths(kept_groups) < min_cluster_size)) {
+      return(NULL)
+    }
+    
+    list(
+      groups = kept_groups,
+      consensuses = kept_consensuses,
+      noise = setdiff(parent, unlist(kept_groups, use.names = FALSE))
+    )
+  }
+  
+  hdbscan_candidate <- function(distance_matrix, parent) {
+    fit <- dbscan::hdbscan(
+      stats::as.dist(distance_matrix),
+      minPts = min_cluster_size,
+      cluster_selection_epsilon = 0.05
+    )
+    local_labels <- as.integer(fit$cluster)
+    positive <- sort(setdiff(unique(local_labels), 0L))
+    groups <- lapply(positive, function(cluster) {
+      parent[which(local_labels == cluster)]
+    })
+    make_candidate(parent, groups)
+  }
+  
+  mismatch_distance_local <- function(calls, valid) {
+    n <- nrow(calls)
+    distance <- matrix(0, nrow = n, ncol = n)
+    if (n <= 1L) return(distance)
+    
+    for (first in 2:n) {
+      for (second in seq_len(first - 1L)) {
+        comparable <- valid[first, ] & valid[second, ]
+        value <- if (any(comparable)) {
+          mean(calls[first, comparable] != calls[second, comparable])
+        } else {
+          1
+        }
+        distance[first, second] <- value
+        distance[second, first] <- value
+      }
+    }
+    distance
+  }
+  
+  linked_candidate <- function(parent, original_consensus) {
+    positions <- which(
+      strsplit(original_consensus, "", fixed = TRUE)[[1L]] %in% ambiguous_bases
+    )
+    if (length(positions) < 3L) return(NULL)
+    
+    sequence_matrix <- do.call(rbind, strsplit(sequences[parent], "", fixed = TRUE))
+    quality_matrix <- do.call(rbind, qualities[parent])
+    indicators <- matrix(NA_integer_, nrow = length(parent), ncol = length(positions))
+    
+    for (i in seq_along(positions)) {
+      position <- positions[[i]]
+      calls <- sequence_matrix[, position]
+      valid <- calls %in% bases & quality_matrix[, position] >= min_phred
+      counts <- tabulate(match(calls[valid], bases), nbins = length(bases))
+      if (!sum(counts)) next
+      major <- bases[which.max(counts)]
+      indicators[valid, i] <- as.integer(calls[valid] != major)
+    }
+    
+    tests <- list()
+    p_values <- numeric(0)
+    if (ncol(indicators) >= 2L) {
+      for (first in seq_len(ncol(indicators) - 1L)) {
+        for (second in (first + 1L):ncol(indicators)) {
+          valid <- !is.na(indicators[, first]) & !is.na(indicators[, second])
+          if (sum(valid) < 6L) next
+          a <- indicators[valid, first]
+          b <- indicators[valid, second]
+          n11 <- sum(a == 1L & b == 1L)
+          n10 <- sum(a == 1L & b == 0L)
+          n01 <- sum(a == 0L & b == 1L)
+          n00 <- sum(a == 0L & b == 0L)
+          denominator <- sqrt(
+            (n11 + n10) * (n01 + n00) *
+              (n11 + n01) * (n10 + n00)
+          )
+          phi <- if (denominator > 0) {
+            (n11 * n00 - n10 * n01) / denominator
+          } else {
+            0
+          }
+          p_value <- stats::fisher.test(
+            matrix(c(n11, n10, n01, n00), nrow = 2L, byrow = TRUE),
+            alternative = "greater"
+          )$p.value
+          tests[[length(tests) + 1L]] <- c(
+            first = first, second = second, phi = phi, n11 = n11
+          )
+          p_values <- c(p_values, p_value)
+        }
+      }
+    }
+    if (!length(tests)) return(NULL)
+    
+    q_values <- stats::p.adjust(p_values, method = "BH")
+    keep <- which(vapply(tests, function(x) {
+      x[["phi"]] >= 0.50 && x[["n11"]] >= 3L
+    }, logical(1L)) & q_values <= 0.01)
+    if (!length(keep)) return(NULL)
+    
+    graph <- vector("list", length(positions))
+    for (i in keep) {
+      first <- as.integer(tests[[i]][["first"]])
+      second <- as.integer(tests[[i]][["second"]])
+      graph[[first]] <- c(graph[[first]], second)
+      graph[[second]] <- c(graph[[second]], first)
+    }
+    
+    seen <- rep(FALSE, length(positions))
+    largest_component <- integer(0)
+    for (start in seq_along(positions)) {
+      if (seen[start]) next
+      queue <- start
+      seen[start] <- TRUE
+      component <- integer(0)
+      while (length(queue)) {
+        node <- queue[[1L]]
+        queue <- queue[-1L]
+        component <- c(component, node)
+        neighbours <- graph[[node]]
+        neighbours <- neighbours[!seen[neighbours]]
+        if (length(neighbours)) {
+          seen[neighbours] <- TRUE
+          queue <- c(queue, neighbours)
+        }
+      }
+      if (length(component) > length(largest_component)) {
+        largest_component <- component
+      }
+    }
+    if (length(largest_component) < 3L) return(NULL)
+    
+    selected <- positions[largest_component]
+    calls <- sequence_matrix[, selected, drop = FALSE]
+    valid <- quality_matrix[, selected, drop = FALSE] >= min_phred &
+      calls %in% bases
+    distance <- mismatch_distance_local(calls, valid)
+    hdbscan_candidate(distance, parent)
+  }
+  
+  supported_site_candidate <- function(parent) {
+    if (length(parent) < 2L * min_cluster_size) return(NULL)
+    sequence_matrix <- do.call(rbind, strsplit(sequences[parent], "", fixed = TRUE))
+    quality_matrix <- do.call(rbind, qualities[parent])
+    valid <- quality_matrix >= min_phred & sequence_matrix %in% bases
+    counts <- vapply(bases, function(base) {
+      colSums(sequence_matrix == base & valid)
+    }, numeric(ncol(sequence_matrix)))
+    counts <- t(counts)
+    ordered <- apply(counts, 2L, sort)
+    if (!is.matrix(ordered)) ordered <- matrix(ordered, nrow = length(bases))
+    positions <- which(ordered[3L, ] >= min_cluster_size)
+    if (!length(positions)) return(NULL)
+    
+    calls <- sequence_matrix[, positions, drop = FALSE]
+    local_valid <- valid[, positions, drop = FALSE]
+    distance <- mismatch_distance_local(calls, local_valid)
+    hdbscan_candidate(distance, parent)
+  }
+  
+  rambo_feature_candidate <- function(parent) {
+    if (length(parent) < 2L * min_cluster_size || is.null(features) || !ncol(features)) {
+      return(NULL)
+    }
+    local <- features[parent, , drop = FALSE]
+    variable <- vapply(seq_len(ncol(local)), function(column) {
+      values <- local[, column]
+      values <- values[is.finite(values)]
+      length(values) && min(values) != max(values)
+    }, logical(1L))
+    if (!any(variable)) return(NULL)
+    
+    local <- local[, variable, drop = FALSE]
+    weights <- feature_weights[variable]
+    weights[!is.finite(weights) | weights < 0] <- 0
+    if (!sum(weights)) weights[] <- 1
+    weights <- weights / sum(weights)
+    
+    distance <- matrix(0, nrow = length(parent), ncol = length(parent))
+    if (length(parent) > 1L) {
+      for (first in 2:length(parent)) {
+        for (second in seq_len(first - 1L)) {
+          value <- sum((local[first, ] != local[second, ]) * weights)
+          distance[first, second] <- value
+          distance[second, first] <- value
+        }
+      }
+    }
+    hdbscan_candidate(distance, parent)
+  }
+  
+  diagnostics <- list()
+  next_label <- max(c(0L, labels), na.rm = TRUE)
+  parent_clusters <- sort(setdiff(unique(labels), 0L))
+  
+  for (parent_cluster in parent_clusters) {
+    parent <- which(labels == parent_cluster & is_outlier == 0L)
+    if (length(parent) < 2L * min_cluster_size) next
+    
+    original_consensus <- consensus_local(parent)
+    candidate <- linked_candidate(parent, original_consensus)
+    stage <- "linked"
+    
+    if (is.null(candidate)) {
+      supported <- supported_site_candidate(parent)
+      rambo <- rambo_feature_candidate(parent)
+      support_is_guarded <-
+        !is.null(supported) &&
+        !is.null(rambo) &&
+        length(supported$noise) <= min(lengths(supported$groups))
+      candidate <- if (support_is_guarded) supported else NULL
+      stage <- "supported"
+    }
+    
+    if (is.null(candidate)) next
+    
+    group_order <- order(lengths(candidate$groups), decreasing = TRUE)
+    candidate$groups <- candidate$groups[group_order]
+    candidate$consensuses <- candidate$consensuses[group_order]
+    
+    labels[parent] <- 0L
+    is_outlier[parent] <- 1L
+    for (i in seq_along(candidate$groups)) {
+      child_label <- if (i == 1L) {
+        parent_cluster
+      } else {
+        next_label <- next_label + 1L
+        next_label
+      }
+      labels[candidate$groups[[i]]] <- child_label
+      is_outlier[candidate$groups[[i]]] <- 0L
+    }
+    
+    diagnostics[[length(diagnostics) + 1L]] <- data.frame(
+      parent_cluster = parent_cluster,
+      stage = stage,
+      input_reads = length(parent),
+      output_clusters = length(candidate$groups),
+      output_reads = paste(lengths(candidate$groups), collapse = ","),
+      noise_reads = length(candidate$noise),
+      stringsAsFactors = FALSE
+    )
+  }
+  
+  diagnostics <- if (length(diagnostics)) {
+    do.call(rbind, diagnostics)
+  } else {
+    data.frame(
+      parent_cluster = integer(0), stage = character(0),
+      input_reads = integer(0), output_clusters = integer(0),
+      output_reads = character(0), noise_reads = integer(0),
+      stringsAsFactors = FALSE
+    )
+  }
+  
+  # Look for an unrepresented local peak on markers that already separate native cores.
+  # The original feature weights, clustering and outlier rules above are unchanged.
+  merge_markers <- integer()
+  primary_changed <- FALSE
+  repeat {
+    if (is.null(features) || is.null(colnames(features))) break
+    cores <- sort(unique(labels[labels > 0L & !is_outlier]))
+    cores <- cores[vapply(cores, function(g) sum(labels == g & !is_outlier) >= min_cluster_size, logical(1))]
+    if (length(cores) < 2L) break
+    nm <- colnames(features)
+    if (!all(grepl("^pos[0-9]+:[ACGT]$", nm))) break
+    pos <- as.integer(sub("^pos([0-9]+):.*", "\\1", nm))
+    sites <- sort(unique(pos))
+    dna <- ShortRead::sread(fq)
+    masked <- vapply(sites,function(j) as.character(Biostrings::subseq(dna,start=j,width=1L)),
+                     character(n_reads))
+    obs <- matrix(match(masked, bases, nomatch=5L)-1L, nrow=n_reads)
+    L <- length(sites)
+    cnt <- matrix(vapply(0:3, function(b) colSums(obs==b), numeric(L)), L, 4L)
+    allowed <- matrix(FALSE,L,4L)
+    allowed[cbind(seq_len(L),max.col(cnt,ties.method="first"))] <- TRUE
+    allowed[cbind(match(pos,sites),match(sub("^.*:", "", nm),bases))] <- TRUE
+
+    seed <- matrix(4L,length(cores),L)
+    for (i in seq_along(cores)) {
+      rows <- which(labels==cores[i] & !is_outlier)
+      cnt <- matrix(vapply(0:3, function(b) colSums(obs[rows,,drop=FALSE]==b), numeric(L)),L,4L)
+      depth <- rowSums(cnt); m <- max.col(cnt,ties.method="first"); ij <- cbind(seq_len(L),m)
+      ok <- depth>0 & 2*depth>=length(rows) & 3*cnt[ij]>=2*depth & allowed[ij]
+      seed[i,ok] <- m[ok]-1L
+    }
+    j <- which(vapply(seq_len(L),function(k) all(seed[,k]<4L) && length(unique(seed[,k]))>1L,logical(1)))
+    if (!length(j)) break
+    if (is.null(retained_columns)) {
+      # Direct callers may supply only the two alignments. Match their ordered columns;
+      # qualities distinguish repeated columns with the same bases. The driver supplies the exact mask.
+      mw <- BiocGenerics::width(fq)[1L]; fw <- BiocGenerics::width(consensus_fq)[1L]
+      if (mw==fw) retained_columns <- seq_len(mw) else {
+        xm <- as.matrix(dna); xf <- as.matrix(ShortRead::sread(consensus_fq)[consensus_index])
+        qf <- do.call(rbind,qualities)
+        qs <- as.character(Biostrings::quality(Biostrings::quality(fq)))
+        qm <- do.call(rbind,lapply(qs,function(s) utf8ToInt(s)-33L))
+        k <- 1L; retained_columns <- integer(mw)
+        for (i in seq_len(mw)) {
+          nongap <- xm[,i]!="-"
+          while (k<=fw && (!all(xm[,i]==xf[,k]) || !all(qm[nongap,i]==qf[nongap,k]))) k <- k+1L
+          if (k>fw) stop("Masked alignment is not a sequence/quality projection of the full alignment.")
+          retained_columns[i] <- k; k <- k+1L
+        }
+      }
+    }
+    if (length(retained_columns)!=BiocGenerics::width(fq)[1]) stop("Invalid coordinate map for masked alignment.")
+    merge_markers <- retained_columns[sites[j]]
+    X <- obs[,j,drop=FALSE]; S <- unique(seed[,j,drop=FALSE]); K <- nrow(S); L <- length(j)
+    if (K<3L) break
+    complete <- rowSums(X==4L)==0L
+    if (!any(complete)) break
+    counts <- table(apply(X[complete,,drop=FALSE],1,paste0,collapse=""))
+    se <- apply(S,1,paste0,collapse="")
+    proposals <- new.env(hash=TRUE,parent=emptyenv())
+    for (a in seq_len(K-2L)) for (b in seq.int(a+1L,K-1L)) for (c in seq.int(b+1L,K)) {
+      x <- S[a,]; y <- S[b,]; z <- S[c,]
+      if (all(x==y | x==z | y==z)) assign(paste0(ifelse(x==y,x,z),collapse=""),TRUE,envir=proposals)
+    }
+    accepted <- character()
+    for (h in setdiff(ls(proposals,all.names=TRUE),se)) {
+      support <- unname(counts[h])
+      if (is.na(support) || support<min_cluster_size) next
+      v <- strsplit(h,"",fixed=TRUE)[[1L]]; high <- 0L
+      for (s in seq_len(L)) for (alt in setdiff(as.character(0:3),v[s])) {
+        nbor <- v; nbor[s] <- alt; ct <- unname(counts[paste0(nbor,collapse="")])
+        if (!is.na(ct)) high <- max(high,ct)
+      }
+      if (support>high) accepted <- c(accepted,h)
+    }
+    if (!length(accepted)) break
+    keys <- sort(unique(c(se,accepted)))
+    T <- do.call(rbind,lapply(strsplit(keys,"",fixed=TRUE),as.integer))
+    D <- vapply(seq_len(nrow(T)),function(k) rowSums(sweep(X,2,T[k,],FUN="!=")&X!=4L),numeric(n_reads))
+    m <- D==apply(D,1,min); uniq <- rowSums(m)==1L
+    w <- colSums(m[uniq,,drop=FALSE])+.5; w <- w/sum(w)
+    for (i in seq_len(150L)) {
+      r <- sweep(m,2,w,"*"); r <- r/rowSums(r)
+      v <- (colSums(r)+.5)/(n_reads+.5*length(w))
+      if (max(abs(v-w))<1e-10) break
+      w <- v
+    }
+    score <- sweep(m,2,w,"*"); k <- max.col(score,ties.method="first")
+    amb <- rowSums(abs(score-score[cbind(seq_len(n_reads),k)])<=1e-10)>1L | rowSums(X<4L)==0L
+    for (key in sort(accepted)) {
+      i <- which(!amb & keys[k]==key)
+      if (length(i)<min_cluster_size) next
+      labels[i] <- max(labels)+1L; is_outlier[i] <- 0L
+      primary_changed <- TRUE
+    }
+    break
+  }
+
+  list(
+    labels = labels,
+    is_outlier = is_outlier,
+    merge_markers = merge_markers,
+    primary_changed = primary_changed,
+    diagnostics = diagnostics
+  )
 }
 
 

@@ -178,11 +178,13 @@ filter_homopolymer_alignment <- function(
   if (file.exists(output_file)) file.remove(output_file)
   ShortRead::writeFastq(fq_filtered, output_file, compress = FALSE)
   
-  cbind.data.frame(
+  result <- cbind.data.frame(
     Original        = original_cols,
     Removed         = filtered_cols,
     Remaining       = remaining_cols,
     Percent_Removed = round(100 * filtered_cols / original_cols),
     Output          = output_file
   )
+  attr(result, "retained_columns") <- setdiff(seq_len(original_cols), cols_to_remove)
+  result
 }

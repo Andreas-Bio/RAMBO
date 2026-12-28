@@ -87,8 +87,8 @@ NumericVector ultra_avg_qscore(CharacterVector qvec) {
       if (verbose) message("All reads filtered due to low quality: ", fastq_file)
       return(invisible(NULL))
     }
-    if (sum(keep) <= 10) {
-      if (verbose) message("Too few reads after filtering (<=10): ", fastq_file)
+    if (sum(keep) <= 5) {
+      if (verbose) message("Too few reads after filtering (<=5): ", fastq_file)
       return(invisible(NULL))
     }
     fq <- fq[keep]

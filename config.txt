@@ -12,12 +12,17 @@
 mode <- "fastq" #!!!
 dummy_qscores_phred <- 22 #DNC
 
+# ONT uses the calibrated homopolymer length caller; PacBio uses the native caller.
+# "auto": PB/PacBio filename prefixes select PacBio; other files use ONT.
+# For generic PacBio filenames set "PacBio" explicitly. "ONT" forces ONT for all files.
+consensus_platform <- "auto" #!!!
+
 # All samples must end in this suffix preceded by an underscore _
 input_suffix <- "refined" #!!!
 
 # Directory containing the input sample files.
 # This path can be relative to the script location, but full absolute paths are recommended for reproducibility and compatibility in batch processing.
-# Files contained in this folder should have no spaces in their names. # Do remember trailing / please.
+# Files contained in this folder should have no spaces in their names.
 sample_path <- paste0(this.path::here(), "/test/") #!!!
 
 # Number of CPU threads to use for parallel processing.
@@ -28,7 +33,7 @@ n_thread <- min(parallel::detectCores() - 1, 16) #!!!
 filter_nanopore_batch.suffix_lowq <- "_lowQremoved" #DNC # Suffix for quality-filtered FASTQ output
 filter_nanopore_batch.max_removal_fraction <- 0.1 #DNC # Maximum allowable fraction of reads to remove during quality filtering
 filter_nanopore_batch.mad_threshold <- 3 #DNC # MAD threshold for filtering low-quality reads
-filter_nanopore_batch.output_quality_pdf <- paste0(sample_path,"quality_summary.pdf") #DNC # PDF output for read quality summary
+filter_nanopore_batch.output_quality_pdf <- file.path(sample_path,"quality_summary.pdf") #DNC # PDF output for read quality summary
 filter_nanopore_batch.dummy_qscores_phred <- 22 #DNC # Synthetic Phred score used when converting FASTA to FASTQ
 
 # ---------------- Alignment Parameters ----------------
@@ -36,7 +41,8 @@ filter_nanopore_batch.dummy_qscores_phred <- 22 #DNC # Synthetic Phred score use
 # Providing the full path allows for version control, avoids reliance on system PATH,
 # and ensures compatibility with Windows where command-line tools may not be globally accessible.
 # On Linux you can use "which mafft" in the console to get the path.
-align_fastq_with_mafft.my_mafft <- "D:/R/mafft-win/mafft.bat" #example: "/usr/local/bin/mafft"
+align_fastq_with_mafft.my_mafft <- file.path(this.path::here(), "mafft.bat")
+#align_fastq_with_mafft.my_mafft <- "D:/R/mafft-win/mafft.bat" #example: "/usr/local/bin/mafft"
 
 align_fastq_with_mafft.output_suffix_align <- "_aligned" #DNC # Suffix for MAFFT alignment output
 align_fastq_with_mafft.gap_quality_char <- "!" #DNC # Gap quality character inserted in aligned sequences
@@ -125,6 +131,10 @@ merge_and_regenerate_consensus.min_cluster_size <- 6  #DNC
 merge_and_regenerate_consensus.iupac_min_count <- 3  #DNC
 # Minimum count of sequences supporting a variant base before it can be represented with an IUPAC ambiguity code.
 
+generate_consensus_with_export.phred_threshold <- 15L #DNC
+# Minimum per-base PHRED score required for a nucleotide call to contribute to
+# variant refinement and consensus generation. Lower-quality base calls are ignored.
+
 merge_and_regenerate_consensus.max_pairwise_distance <- 0  #!!!
 # Maximum allowed pairwise distance between sequences when merging. 
-# A value of 0 disables merging unless sequences are identical.
+# Zero requires zero counted differences at the positions used by that merge pass.

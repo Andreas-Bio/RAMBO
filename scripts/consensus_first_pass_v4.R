@@ -8,10 +8,11 @@ generate_consensus_with_export <- function(
     output_suffix = "_consensus",
     max_pairs = 8^10,
     seed = NULL,
-    pairwise_subset_max_inliers = 200L
+    pairwise_subset_max_inliers = 200L,
+    model_dir = NULL
 ){
   # --- compile scorer once ---
-  if (!exists("hamming_aligned_dual", mode = "function")) {
+  if (!exists("hamming_aligned_dual", mode = "function", inherits = FALSE)) {
     Rcpp::cppFunction('
   double hamming_aligned_dual(const std::string& a, const std::string& b, bool ambig) {
     if (a.size() != b.size()) return NA_REAL;
@@ -45,6 +46,8 @@ generate_consensus_with_export <- function(
   }', depends = "Rcpp")
   }
   
+  if (!is.null(model_dir))
+    Rcpp::sourceCpp(file.path(model_dir, "length_call.cpp"), env=environment())
   file_stem <- names(results_cluster_i)
   cluster_table_all <- results_cluster_i[[1]]
   fastq_path <- file.path(fastq_dir, paste0(file_stem, ".fastq"))
@@ -98,6 +101,10 @@ generate_consensus_with_export <- function(
       iupac_min_prop  = iupac_min_prop
     )
     
+    if (!is.null(model_dir))
+      consensus_sequence_final <- rambo_tract_lengths(consensus_sequence_final,
+        as.character(dna_aligned_inlier_sequences), qual_char_inlier_sequences, model_dir)
+
     # stats
     seqs_chr <- as.character(dna_aligned_inlier_sequences)
     n_inliers <- length(seqs_chr)
